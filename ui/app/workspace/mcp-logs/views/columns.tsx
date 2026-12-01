@@ -4,7 +4,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdownMenu";
 import { TruncatedLabel } from "@/components/ui/truncatedLabel";
-import { mapAppToClientApp, mapUserAgentToApp, Status, StatusBarColors, Statuses } from "@/lib/constants/logs";
+import { mapAppToClientApp, mapUserAgentToApp, MCPStatus, MCPStatuses, StatusBarColors } from "@/lib/constants/logs";
 import type { MCPToolLogEntry } from "@/lib/types/logs";
 import { ColumnDef, Row } from "@tanstack/react-table";
 import { format, formatDistanceToNow, isValid } from "date-fns";
@@ -14,10 +14,10 @@ import { getLocale } from "@/lib/i18n";
 import { dateFnsLocale } from "@/lib/i18n/dateLocale";
 
 // Helper function to validate status and return a safe Status value
-const getValidatedStatus = (status: string): Status => {
-	// Check if status is a valid Status by checking against Statuses array
-	if (Statuses.includes(status as Status)) {
-		return status as Status;
+const getValidatedStatus = (status: string): MCPStatus => {
+	// Check if status is a valid MCP status
+	if (MCPStatuses.includes(status as MCPStatus)) {
+		return status as MCPStatus;
 	}
 	if (status === "unknown") return "cancelled";
 	// Fallback to "processing" for unknown statuses
@@ -133,10 +133,33 @@ export const createMCPColumns = (
 			const appKey = row.original.app || row.original.app_key;
 			const app = appKey ? mapAppToClientApp(appKey) : mapUserAgentToApp(row.original.user_agent);
 			const icon = appKey ? customAppIcons[appKey] || app.icon : app.icon;
+			const userAgent = row.original.user_agent;
 			return (
-				<div className="flex min-w-0 items-center gap-2" title={row.original.user_agent || undefined}>
-					{icon ? <img src={icon} alt={app.name} width={20} height={20} loading="lazy" decoding="async" className="shrink-0" /> : null}
-					<span className="truncate text-[12px]">{app.name}</span>
+				<div className="flex min-w-0 items-center gap-2">
+					{icon ? (
+						<img
+							src={icon}
+							alt={app.name}
+							title={userAgent || undefined}
+							width={20}
+							height={20}
+							loading="lazy"
+							decoding="async"
+							className="shrink-0"
+						/>
+					) : null}
+					<TruncatedLabel
+						className="text-[12px]"
+						tooltipSide="top"
+						tooltip={
+							<div className="flex max-w-xs flex-col gap-0.5">
+								<span>{app.name}</span>
+								{userAgent ? <span className="text-muted-foreground font-mono text-[11px] break-all">{userAgent}</span> : null}
+							</div>
+						}
+					>
+						{app.name}
+					</TruncatedLabel>
 				</div>
 			);
 		},

@@ -303,6 +303,14 @@ func forwardAzureDeploymentChatFields(ctx *fasthttp.RequestCtx, bifrostCtx *sche
 	}
 	req.SetExtraParams(unknown)
 	bifrostCtx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, true)
+	// An On Your Data request goes to the deployments route, which takes an api-version: the
+	// caller's picks the Azure API contract its code expects, so the provider sends it instead
+	// of its own default. Recorded only here, so a plain chat request sets nothing on the context.
+	if _, onYourData := unknown["data_sources"]; onYourData {
+		if version := ctx.QueryArgs().Peek("api-version"); len(version) > 0 {
+			bifrostCtx.SetValue(schemas.BifrostContextKeyAzureDeploymentAPIVersion, string(version))
+		}
+	}
 }
 
 // openAIRawPassthrough reports whether the raw upstream bytes are already the
@@ -1608,24 +1616,34 @@ func CreateOpenAIRouteConfigs(pathPrefix string, handlerStore lib.HandlerStore) 
 	return routes
 }
 
-// OpenAIUsage is the OpenAI-compatible usage shape: the standard usage fields,
-// but cost is the bare total (float) rather than the nested BifrostCost object
-// which strict OpenAI SDKs reject. The embedded pointer promotes every other
-// usage field unchanged; the shallower Cost field shadows the embedded object's
-// `cost` at marshal time.
+// OpenAIUsage is the Chat/Text Completions usage shape. Explicitly reported zero
+// counts remain present, and cost is the bare total (float) rather than the
+// nested BifrostCost object which strict OpenAI SDKs reject. The embedded pointer
+// promotes the remaining usage fields unchanged.
 type OpenAIUsage struct {
 	*schemas.BifrostLLMUsage
-	Cost *float64 `json:"cost,omitempty"`
+	PromptTokens     *int     `json:"prompt_tokens,omitempty"`
+	CompletionTokens *int     `json:"completion_tokens,omitempty"`
+	Cost             *float64 `json:"cost,omitempty"`
 }
 
 // newOpenAIUsage wraps u so cost serializes as the bare total float. Copies the
 // total into a local, so the wrapper never aliases into the shared response.
 func newOpenAIUsage(u *schemas.BifrostLLMUsage) *OpenAIUsage {
-	if u == nil || u.Cost == nil {
-		return &OpenAIUsage{BifrostLLMUsage: u}
+	usage := &OpenAIUsage{BifrostLLMUsage: u}
+	if u != nil {
+		if u.PromptTokens != 0 || u.PromptTokensExplicitZero {
+			usage.PromptTokens = &u.PromptTokens
+		}
+		if u.CompletionTokens != 0 || u.CompletionTokensExplicitZero {
+			usage.CompletionTokens = &u.CompletionTokens
+		}
+		if u.Cost != nil {
+			total := u.Cost.TotalCost
+			usage.Cost = &total
+		}
 	}
-	total := u.Cost.TotalCost
-	return &OpenAIUsage{BifrostLLMUsage: u, Cost: &total}
+	return usage
 }
 
 // openAIResponsesUsage / openAIImageUsage / openAIVideoUsage are the same
@@ -1720,18 +1738,20 @@ func openAIWireResponses(r *schemas.BifrostResponsesResponse) *openAIResponsesRe
 // legacy shape SDKs tolerate. Only provider-supplied cost reaches here (Bifrost
 // computes cost log-only), and it stays intact in logs. The rewrite wraps rather
 // than mutates, so the shared response (which governance/telemetry may still read
-// on another goroutine) is untouched. Raw upstream payloads and cost-free
-// responses pass through unchanged.
+// on another goroutine) is untouched. Chat/Text Completions also retain the
+// explicitly reported zero counts. Raw upstream payloads pass through unchanged.
 func openAIWireCostResponse(v interface{}) interface{} {
 	switch r := v.(type) {
 	case *schemas.BifrostChatResponse:
 		if r != nil && r.Usage != nil && r.Usage.Cost != nil {
 			return &openAIChatResponse{BifrostChatResponse: r, Usage: newOpenAIUsage(r.Usage)}
 		}
+		return r.WithPreservedUsage()
 	case *schemas.BifrostTextCompletionResponse:
 		if r != nil && r.Usage != nil && r.Usage.Cost != nil {
 			return &openAITextResponse{BifrostTextCompletionResponse: r, Usage: newOpenAIUsage(r.Usage)}
 		}
+		return r.WithPreservedUsage()
 	case *schemas.BifrostResponsesResponse:
 		if r != nil && r.Usage != nil && r.Usage.Cost != nil {
 			return openAIWireResponses(r)
@@ -2829,6 +2849,9 @@ func extractResponsesLifecycleFromPath(_ lib.HandlerStore) PreRequestCallback {
 				}
 				r.StartingAfter = schemas.Ptr(n)
 			}
+			if raw := ctx.QueryArgs().Peek("last_event_id"); len(raw) > 0 {
+				r.LastEventID = schemas.Ptr(string(raw))
+			}
 			if raw := ctx.QueryArgs().Peek("include_obfuscation"); len(raw) > 0 {
 				b, err := strconv.ParseBool(string(raw))
 				if err != nil {
@@ -2902,20 +2925,11 @@ func parseOpenAIFileUploadMultipartRequest(ctx *fasthttp.RequestCtx, req interfa
 		return errors.New("file field is required")
 	}
 
+	// Pass the file as a handle, not bytes: a file over fasthttp's in-memory limit stays in the
+	// request's temp file and is streamed to the provider (or read once, for a provider that
+	// needs the bytes). Uploads are served synchronously, so the temp file outlives its use.
 	fileHeader := fileHeaders[0]
-	file, err := fileHeader.Open()
-	if err != nil {
-		return err
-	}
-	defer file.Close()
-
-	// Read file data
-	fileData, err := io.ReadAll(file)
-	if err != nil {
-		return err
-	}
-
-	uploadReq.File = fileData
+	uploadReq.FileSource = schemas.NewMultipartFileBodySource(fileHeader)
 	uploadReq.Filename = fileHeader.Filename
 
 	if contentTypeValues := form.Value["content_type"]; len(contentTypeValues) > 0 && contentTypeValues[0] != "" {
@@ -3863,11 +3877,66 @@ func videoIDProviderSuffix(videoID string) string {
 	return ""
 }
 
+// parseOpenAIImageEditJSONRequest reads OpenAI's application/json image edit body, where images
+// are referenced by image_url. A mask must be a base64 data URL, since Bifrost carries mask bytes only.
+func parseOpenAIImageEditJSONRequest(body []byte, imageEditReq *openai.OpenAIImageEditRequest) error {
+	var jsonReq openai.OpenAIImageEditJSONRequest
+	if err := sonic.Unmarshal(body, &jsonReq); err != nil {
+		return fmt.Errorf("invalid image edit request: %w", err)
+	}
+	if jsonReq.Model == "" {
+		return errors.New("model field is required")
+	}
+	if jsonReq.Prompt == "" {
+		return errors.New("prompt field is required")
+	}
+	if len(jsonReq.Images) == 0 {
+		return errors.New("at least one image is required")
+	}
+	images := make([]schemas.ImageInput, 0, len(jsonReq.Images))
+	for _, ref := range jsonReq.Images {
+		if ref.ImageURL == "" {
+			return errors.New("each image needs an image_url; file_id references are not supported")
+		}
+		images = append(images, schemas.ImageInput{URL: ref.ImageURL})
+	}
+	if jsonReq.Mask != nil {
+		_, isBase64, payload, ok := schemas.ParseDataURL(jsonReq.Mask.ImageURL)
+		if !ok || !isBase64 {
+			return errors.New("mask must be a base64 data URL in image_url")
+		}
+		mask, err := base64.StdEncoding.DecodeString(payload)
+		if err != nil {
+			return fmt.Errorf("invalid mask data URL: %w", err)
+		}
+		imageEditReq.Mask = mask
+	}
+
+	imageEditReq.Model = jsonReq.Model
+	imageEditReq.Input = &schemas.ImageEditInput{Images: images, Prompt: jsonReq.Prompt}
+	imageEditReq.Stream = jsonReq.Stream
+	imageEditReq.Fallbacks = jsonReq.Fallbacks
+	imageEditReq.N = jsonReq.N
+	imageEditReq.Size = jsonReq.Size
+	imageEditReq.ResponseFormat = jsonReq.ResponseFormat
+	imageEditReq.Quality = jsonReq.Quality
+	imageEditReq.Background = jsonReq.Background
+	imageEditReq.InputFidelity = jsonReq.InputFidelity
+	imageEditReq.PartialImages = jsonReq.PartialImages
+	imageEditReq.OutputFormat = jsonReq.OutputFormat
+	imageEditReq.OutputCompression = jsonReq.OutputCompression
+	imageEditReq.User = jsonReq.User
+	return nil
+}
+
 // parseOpenAIImageEditMultipartRequest is a RequestParser that handles multipart/form-data for image edit requests
 func parseOpenAIImageEditMultipartRequest(ctx *fasthttp.RequestCtx, req interface{}) error {
 	imageEditReq, ok := req.(*openai.OpenAIImageEditRequest)
 	if !ok {
 		return errors.New("invalid request type for image edit")
+	}
+	if !strings.HasPrefix(strings.ToLower(string(ctx.Request.Header.ContentType())), "multipart/form-data") {
+		return parseOpenAIImageEditJSONRequest(ctx.PostBody(), imageEditReq)
 	}
 
 	// Parse multipart form
@@ -4303,7 +4372,8 @@ func openAIRawRequestBodyRewriter(requestType schemas.RequestType) schemas.RawRe
 	switch requestType {
 	case schemas.ChatCompletionRequest:
 		collect = collectOpenAIChatRawRequestTextPaths
-	case schemas.ResponsesRequest:
+	case schemas.ResponsesRequest, schemas.CompactionRequest:
+		// A compaction body carries the same input and instructions as a Responses body.
 		collect = collectOpenAIResponsesRawRequestTextPaths
 	case schemas.TextCompletionRequest:
 		collect = collectOpenAITextCompletionRawRequestTextPaths

@@ -98,7 +98,8 @@ scenario that never sets versions keeps the handshakes and session counts it had
 `init_fail` and `bad_version` apply to `server/discover` as they do to `initialize`: the first
 fails the handshake, the second advertises that one version instead of the list. Requests the
 STDIO bridge forwards never take the sessionless path: stdio has no headers to check, and the
-bridge answers one message at a time, so it cannot hold a listen stream open.
+bridge answers one message at a time, so it cannot hold a `subscriptions/listen` stream open
+(it relays the session's GET stream instead, see below).
 
 ### The STDIO bridge
 
@@ -106,7 +107,10 @@ A STDIO server cannot share memory with the fleet, since the process under
 test spawns it. Rather than reimplement the state there, and end up with two
 tool sets and two sets of counters to keep in step, the child is deliberately
 thin: it reads newline-delimited JSON-RPC from stdin, forwards each message to
-the fleet over HTTP, and writes the reply to stdout. Every control verb keeps
+the fleet over HTTP, and writes the reply to stdout. Once the fleet issues a
+session, the child also holds that session's GET stream open and writes what
+the server pushes on it (`notify/tools-changed` among them) to stdout between
+replies, as a real STDIO server would. Every control verb keeps
 working unchanged, and what is actually under test on this transport
 (subprocess lifecycle, pipe framing, respawn after death) is exercised for
 real.
@@ -228,6 +232,7 @@ sent to a client.
 | `reply` | the CallToolResult tools/call returns, verbatim: several content blocks, `structuredContent`, `isError`. An empty result is `{"content":[]}`; clients reject a missing `content`. |
 | `reply_error` | the JSON-RPC error tools/call answers with, `{"code","message","data"}` as given, e.g. `{"code":-32021,"message":"missing capability","data":{"capability":"elicitation"}}` |
 | `reply_env` | answer with this variable from the stdio bridge's registered environment |
+| `progress` | `[{"progress","total","message"}]`, sent in order as `notifications/progress` ahead of the result, under the call's `_meta.progressToken`, and only to a call that sent one. A streamable HTTP call is then answered as an SSE stream; the stdio bridge writes each message as its own line. `progress` must increase with every step |
 | `fault` | a fault set that replaces the server-wide one for calls to this tool (see below) |
 
 Without `reply`, `reply_error` or `reply_env`, a call echoes
@@ -380,6 +385,7 @@ default `user`). That identity is what calls are attributed to, so
 | `deny` | every authorization ends in `access_denied` |
 | `access_ttl` | access token lifetime (default `1h`) |
 | `rotate_refresh` | a refresh issues a new refresh token and retires the old one |
+| `revoke_on_reuse` | with `rotate_refresh`, presenting a retired refresh token revokes the whole grant (counted in `reuse_revocations`), as Notion's MCP server does |
 | `metadata_documents` | `"advertised"` or `"accepted"`: an https `client_id` is a Client ID Metadata Document, fetched at its first authorization; `"advertised"` also sets `client_id_metadata_document_supported` in the metadata |
 | `metadata_documents_via` | the base URL documents are fetched through, sending the document's own host and scheme as `Host` and `X-Forwarded-Proto` (default: the document URL itself) |
 
@@ -397,7 +403,7 @@ session needs only its id, and mcp-go sends it without credentials.
 
 `GET /control/<s>` gains `oauth`: clients, grants with their current tokens,
 counters (`prm`, `metadata`, `register`, `authorize`, `token_code`,
-`token_refresh`, `token_errors`, `rejected`, `metadata_document_fetches`),
+`token_refresh`, `token_errors`, `rejected`, `reuse_revocations`, `metadata_document_fetches`),
 queued failures, and a log of the
 last 500 requests with the raw secrets, verifier result (`pkce`), resource and
 tokens presented and issued. A grant's earlier access tokens stay valid until
@@ -512,6 +518,7 @@ something other than one call (`methods`, `init_fail`, `bad_version`,
 |---|---|
 | `calls` | keyed by the tool the server **resolved** the request to, not the name the caller sent. A call stopped in front of the tool, by an injected status, a 401 or a 404, is not counted here but is in `methods`. A client that maps a caller-facing name to the wrong upstream tool returns a correct-looking response and a wrong counter, and nothing else catches it. |
 | `calls_by_identity` | that revoking one caller's credential did not affect another's |
+| `progress_calls` | by tool, the calls that carried a `progressToken` and were sent progress, so a test can prove a client asked an upstream for progress only when its own caller did |
 | `sessions` | the reconnect signal for HTTP (see below) |
 | `open_streams` / `max_streams` | stream-level leak detection |
 | `methods` | every JSON-RPC request received, counted as it arrives, before any fault, credential or session check can answer it. A call answered with an injected status, a 401 or a 404 still counts, so retries are countable. Unimplemented methods count too, so a surprise surfaces. |
