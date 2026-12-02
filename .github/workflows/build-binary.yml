@@ -1,0 +1,56 @@
+name: Build bifrost-http (linux/amd64)
+
+# 手动触发：构建 UI + 编译静态 Linux 二进制，并上传可下载的 artifact。
+# 适用于没有 Docker 的小型服务器：在 GitHub 云端完成构建，服务器只接收最终二进制。
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "版本号（不含 v，例如 0.01）"
+        required: true
+        default: "dev-build"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.3"
+          cache: true
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: ".nvmrc"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Build UI
+        run: make build-ui
+
+      - name: Build static binary
+        run: |
+          bash ./.github/workflows/scripts/build-executables.sh \
+            "${{ inputs.version }}" "linux/amd64"
+
+      - name: Verify binary
+        run: |
+          file dist/linux/amd64/bifrost-http
+          ldd dist/linux/amd64/bifrost-http || true
+          cat dist/linux/amd64/bifrost-http.sha256
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bifrost-http-linux-amd64
+          path: dist/linux/amd64/
+          retention-days: 7
