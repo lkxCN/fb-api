@@ -10,9 +10,13 @@ on:
         description: "版本号（不含 v，例如 0.01）"
         required: true
         default: "dev-build"
+      release:
+        description: "构建后发布 GitHub Release"
+        type: boolean
+        default: false
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -64,3 +68,14 @@ jobs:
           name: bifrost-http-linux-amd64
           path: dist/linux/amd64/
           retention-days: 7
+
+      - name: Publish release
+        if: ${{ inputs.release }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ inputs.version }}
+          name: v${{ inputs.version }}
+          files: |
+            dist/linux/amd64/bifrost-http
+            dist/linux/amd64/bifrost-http.sha256
+          fail_on_unmatched_files: true
