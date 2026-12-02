@@ -24,8 +24,9 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: "1.27.3"
+          go-version: "1.27.4"
           cache: true
+          cache-dependency-path: "**/go.sum"
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -39,8 +40,17 @@ jobs:
 
       - name: Build static binary
         run: |
-          bash ./.github/workflows/scripts/build-executables.sh \
-            "${{ inputs.version }}" "linux/amd64"
+          # 用 workspace 模式构建，让 transports 使用仓库内最新的 core/framework/plugins，
+          # 而不是 go.mod 中已发布、可能缺少新包（如 framework/mcpdiscovery）的旧版本。
+          source ./.github/workflows/scripts/setup-go-workspace.sh
+          mkdir -p dist/linux/amd64
+          cd transports/bifrost-http
+          CGO_ENABLED=1 GOOS=linux GOARCH=amd64 \
+            go build -trimpath -tags "netgo,osusergo,sqlite_static" \
+            -ldflags "-s -w -buildid= -extldflags '-static' -X main.Version=v${{ inputs.version }}" \
+            -o ../../dist/linux/amd64/bifrost-http .
+          cd ../../dist/linux/amd64
+          sha256sum bifrost-http > bifrost-http.sha256
 
       - name: Verify binary
         run: |
